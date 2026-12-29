@@ -1865,13 +1865,27 @@ static int literal_at(const wchar_t *from, int x, const wchar_t *to,
 }
 
 /* Read the selection independently of the whole-document map. */
-static int selected_source(Bookmark *b, ViewMap v) {
+static int mark_space(wchar_t c) {
+  return issp(c) || c == L'\r' || c == L'\v' || c == 0xa0 || c == 0x3000;
+}
+static int selected_source(Bookmark *b, ViewMap v, int trim) {
   int x = b->sel.cpMin, z = b->sel.cpMax, len = z-x;
   if (len <= 0 || x < 0 || z > v.n || !g_src) return 0;
   wchar_t *needle = calloc((size_t)len+2,sizeof(wchar_t));
   if (!needle) oom();
   GETTEXTEX gt = { (DWORD)((len+2)*sizeof(wchar_t)), GT_SELECTION, 1200, NULL, NULL };
   LRESULT got = SendMessageW(g_re,EM_GETTEXTEX,(WPARAM)&gt,(LPARAM)needle);
+  if (trim && got == len) {
+    int start = 0;
+    while (start < len && mark_space(needle[start])) start++;
+    while (len > start && mark_space(needle[len-1])) len--;
+    len -= start;
+    if (!len) { free(needle); return 0; }
+    memmove(needle,needle+start,len*sizeof(wchar_t));
+    needle[len] = 0;
+    x += start;
+    got = len;
+  }
   int pos = -1;
   if (got == len && !wmemchr(needle,L'\r',len) && !wmemchr(needle,L'\n',len))
   {
@@ -1928,7 +1942,7 @@ static void toggle_mode(void) {
   else {
     ViewMap v = view_map();
     if (b.sel.cpMin == b.sel.cpMax) to_source(&b,v);
-    else if (!selected_source(&b,v)) {
+    else if (!selected_source(&b,v,0)) {
       /* An approximate anchor is safe for scrolling, not for replacing text. */
       to_source(&b,v);
       b.sel.cpMax = b.sel.cpMin;
@@ -1940,49 +1954,65 @@ static void toggle_mode(void) {
   restore_position(b,0);
 }
 
+/* Keep the original text intact until a candidate round-trips through
+   the renderer. HTML is a fallback for colliding Markdown delimiters. */
+typedef struct { const wchar_t *open, *close; } MarkPair;
+static const MarkPair mark_pairs[][2] = {
+  {{L"==",L"=="},{L"<mark>",L"</mark>"}},
+  {{L"**",L"**"},{L"<strong>",L"</strong>"}},
+  {{L"~~",L"~~"},{L"<del>",L"</del>"}},
+  {{L"<u>",L"</u>"},{L"<ins>",L"</ins>"}}
+};
+static int wrapped_at(const wchar_t *s,int n,int a,int z,MarkPair p) {
+  int l = (int)wcslen(p.open), r = (int)wcslen(p.close);
+  return a >= l && z+r <= n && !wcsncmp(s+a-l,p.open,l) && !wcsncmp(s+z,p.close,r);
+}
+static wchar_t *marked_copy(const wchar_t *s,int n,int a,int z,MarkPair p,int remove) {
+  int l = (int)wcslen(p.open), r = (int)wcslen(p.close);
+  WBuf out = {0};
+  wput(&out,s,remove ? a-l : a);
+  if (!remove) wput(&out,p.open,l);
+  wput(&out,s+a,z-a);
+  if (!remove) wput(&out,p.close,r);
+  int tail = remove ? z+r : z;
+  wput(&out,s+tail,n-tail);
+  return out.p;
+}
 static void reader_mark(int id) {
-  static const wchar_t *left[] = {L"==", L"**", L"~~", L"<u>"};
-  static const wchar_t *right[] = {L"==", L"**", L"~~", L"</u>"};
-  const wchar_t *l = left[id], *r = right[id];
-  int nl = (int)wcslen(l), nr = (int)wcslen(r);
-  Bookmark b = remember_place();
+  Bookmark original = remember_place(), b = original;
+  if (b.sel.cpMin >= b.sel.cpMax) return;
   ViewMap v = view_map();
-  int x = b.sel.cpMin, y = b.sel.cpMax;
-  if (x < 0 || y > v.n || x >= y) { drop_map(v); return; }
-  Bookmark original = b;
-  int exact = selected_source(&b,v);
-  int a = b.sel.cpMin, z = b.sel.cpMax, n = v.src[v.n];
-  if (!exact || z-a != y-x ||
-      wmemchr(g_src+a,L'\n',z-a)) {
+  if (!selected_source(&b,v,1)) {
     drop_map(v);
-    MessageBoxW(g_wnd,L"Select plain text within one source line, or edit the Markdown directly.",APP_NAME,MB_OK);
+    MessageBoxW(g_wnd,L"请在同一段内选取连续文字，避开列表符号或已有格式的边界。原文未改动。",APP_NAME,MB_OK);
     return;
   }
-  int remove = a >= nl && z+nr <= n && !wcsncmp(g_src+a-nl,l,nl) && !wcsncmp(g_src+z,r,nr);
-  WBuf out = {0};
-  wput(&out,g_src,remove ? a-nl : a);
-  if (!remove) wput(&out,l,nl);
-  wput(&out,g_src+a,z-a);
-  if (!remove) wput(&out,r,nr);
-  int tail = remove ? z+nr : z;
-  wput(&out,g_src+tail,n-tail);
+  int a = b.sel.cpMin, z = b.sel.cpMax, n = v.src[v.n];
   wchar_t *old = g_src;
-  g_src = out.p;
-  render_view(0);
-  int len;
-  wchar_t *after = re_text(&len);
-  int ok = len == v.n && !wcscmp(after,v.text);
-  free(after);
-  drop_map(v);
-  if (!ok) {
+  const MarkPair *pairs = mark_pairs[id];
+  int remove = wrapped_at(old,n,a,z,pairs[0]) ? 0 :
+               wrapped_at(old,n,a,z,pairs[1]) ? 1 : -1;
+  int ok = 0;
+  for (int k = 0; k < 2; k++) {
+    if (remove >= 0 && k != remove) continue;
+    g_src = marked_copy(old,n,a,z,pairs[k],remove >= 0);
+    render_view(0);
+    int len;
+    wchar_t *after = re_text(&len);
+    ok = len == v.n && !wcscmp(after,v.text);
+    free(after);
+    if (ok) break;
     free(g_src);
     g_src = old;
-    render_view(0);
-    MessageBoxW(g_wnd,L"Formatting would change the displayed text. No changes made.",APP_NAME,MB_OK);
-  } else {
+  }
+  drop_map(v);
+  if (ok) {
     free(old);
     g_dirty = 1;
     update_title();
+  } else {
+    render_view(0);
+    MessageBoxW(g_wnd,L"此处的标记会改变正文，已撤销。请缩小选区，或在 Edit 模式下修改。",APP_NAME,MB_OK);
   }
   restore_position(original,1);
 }
