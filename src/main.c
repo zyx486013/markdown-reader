@@ -1827,7 +1827,7 @@ static Bookmark remember_place(void) {
   GetClientRect(g_re, &rc);
   SendMessageW(g_re, EM_EXGETSEL, 0, (LPARAM)&b.sel);
   b.y = char_y(b.sel.cpMin);
-  if (b.y < 0 || b.y >= rc.bottom || (!g_edit && b.sel.cpMin == b.sel.cpMax)) {
+  if (b.sel.cpMin == b.sel.cpMax && (b.y < 0 || b.y >= rc.bottom || !g_edit)) {
     POINTL pt = {rc.right/3, rc.bottom/3};
     b.sel.cpMin = b.sel.cpMax = (LONG)SendMessageW(g_re, EM_CHARFROMPOS, 0, (LPARAM)&pt);
     if (b.sel.cpMin < 0) b.sel.cpMin = b.sel.cpMax = 0;
@@ -1835,17 +1835,75 @@ static Bookmark remember_place(void) {
   }
   return b;
 }
+
+/* Match a literal selection by its occurrence in the rendered story.
+   Hidden destinations can add matches in Markdown. In that case require
+   unique neighbouring text rather than trusting an approximate offset. */
+static int literal_at(const wchar_t *from, int x, const wchar_t *to,
+                      const wchar_t *needle, int len) {
+  if (!len || x < 0 || wcsncmp(from+x,needle,len)) return -1;
+  int ordinal = 0, total = 0, found = 0, candidate = -1;
+  const wchar_t *p = from;
+  while ((p = wcsstr(p,needle))) {
+    if (p < from+x) ordinal++;
+    total++;
+    p++;
+  }
+  int best = -1, unique = -1;
+  p = to;
+  while ((p = wcsstr(p,needle))) {
+    if (found++ == ordinal) candidate = (int)(p-to);
+    int a = 0, b = 0;
+    while (a < 64 && a < x && a < p-to && from[x-a-1] == p[-a-1]) a++;
+    while (b < 64 && p[len+b] && from[x+len+b] == p[len+b]) b++;
+    if (a+b > best) { best = a+b; unique = (int)(p-to); }
+    else if (a+b == best) unique = -1;
+    p++;
+  }
+  if (total == found) return candidate;
+  return best >= 3 ? unique : -1;
+}
+
+/* Read the selection independently of the whole-document map. */
+static int selected_source(Bookmark *b, ViewMap v) {
+  int x = b->sel.cpMin, z = b->sel.cpMax, len = z-x;
+  if (len <= 0 || x < 0 || z > v.n || !g_src) return 0;
+  wchar_t *needle = calloc((size_t)len+2,sizeof(wchar_t));
+  if (!needle) oom();
+  GETTEXTEX gt = { (DWORD)((len+2)*sizeof(wchar_t)), GT_SELECTION, 1200, NULL, NULL };
+  LRESULT got = SendMessageW(g_re,EM_GETTEXTEX,(WPARAM)&gt,(LPARAM)needle);
+  int pos = -1;
+  if (got == len && !wmemchr(needle,L'\r',len) && !wmemchr(needle,L'\n',len))
+  {
+    pos = literal_at(v.text,x,g_src,needle,len);
+    if (pos < 0) {
+      const wchar_t *only = wcsstr(g_src,needle);
+      if (only && !wcsstr(only+1,needle)) pos = (int)(only-g_src);
+    }
+  }
+  free(needle);
+  if (pos < 0) return 0;
+  b->sel.cpMin = pos;
+  b->sel.cpMax = pos+len;
+  return 1;
+}
 static void to_source(Bookmark *b, ViewMap v) {
   LONG a = b->sel.cpMin, z = b->sel.cpMax;
   b->sel.cpMin = source_at(v,a);
   b->sel.cpMax = z > a && z <= v.n && v.src[z-1] < v.src[v.n]
     ? v.src[z-1]+1 : b->sel.cpMin;
 }
-static void restore_place(Bookmark b) {
-  if (!g_edit) {
+static void restore_position(Bookmark b, int mapped) {
+  if (!g_edit && !mapped) {
     ViewMap v = view_map();
-    b.sel.cpMin = view_at(v,b.sel.cpMin);
-    b.sel.cpMax = view_at(v,b.sel.cpMax);
+    int x = b.sel.cpMin, len = b.sel.cpMax-x, pos = -1;
+    if (len > 0 && x >= 0 && b.sel.cpMax <= v.src[v.n]) {
+      wchar_t *needle = wdup(g_src+x,len);
+      pos = literal_at(g_src,x,v.text,needle,len);
+      free(needle);
+    }
+    b.sel.cpMin = pos >= 0 ? pos : view_at(v,x);
+    b.sel.cpMax = pos >= 0 ? pos+len : view_at(v,b.sel.cpMax);
     drop_map(v);
   }
   SetFocus(g_re);
@@ -1869,12 +1927,17 @@ static void toggle_mode(void) {
   if (g_edit) { pull_text(); render_view(0); }
   else {
     ViewMap v = view_map();
-    to_source(&b,v);
+    if (b.sel.cpMin == b.sel.cpMax) to_source(&b,v);
+    else if (!selected_source(&b,v)) {
+      /* An approximate anchor is safe for scrolling, not for replacing text. */
+      to_source(&b,v);
+      b.sel.cpMax = b.sel.cpMin;
+    }
     drop_map(v);
     enter_edit();
     SetFocus(NULL);
   }
-  restore_place(b);
+  restore_position(b,0);
 }
 
 static void reader_mark(int id) {
@@ -1886,9 +1949,10 @@ static void reader_mark(int id) {
   ViewMap v = view_map();
   int x = b.sel.cpMin, y = b.sel.cpMax;
   if (x < 0 || y > v.n || x >= y) { drop_map(v); return; }
-  to_source(&b,v);
+  Bookmark original = b;
+  int exact = selected_source(&b,v);
   int a = b.sel.cpMin, z = b.sel.cpMax, n = v.src[v.n];
-  if (z-a != y-x || wcsncmp(g_src+a,v.text+x,y-x) ||
+  if (!exact || z-a != y-x ||
       wmemchr(g_src+a,L'\n',z-a)) {
     drop_map(v);
     MessageBoxW(g_wnd,L"Select plain text within one source line, or edit the Markdown directly.",APP_NAME,MB_OK);
@@ -1917,12 +1981,10 @@ static void reader_mark(int id) {
     MessageBoxW(g_wnd,L"Formatting would change the displayed text. No changes made.",APP_NAME,MB_OK);
   } else {
     free(old);
-    b.sel.cpMin += remove ? -nl : nl;
-    b.sel.cpMax += remove ? -nl : nl;
     g_dirty = 1;
     update_title();
   }
-  restore_place(b);
+  restore_position(original,1);
 }
 static void reader_menu(HWND h, LPARAM pos) {
   CHARRANGE s;
@@ -2295,9 +2357,20 @@ static wchar_t *re_text(int *len) {
   GETTEXTEX gt;
   memset(&gt, 0, sizeof gt);
   gt.cb = (DWORD)(((size_t)n + 1) * sizeof(wchar_t));
-  gt.flags = GT_DEFAULT;
+  /* GT_DEFAULT strips structural characters, so its indices diverge
+     from EM_EXGETSEL after tables, quotes and embedded objects. */
+  gt.flags = g_edit ? GT_DEFAULT : GT_RAWTEXT;
   gt.codepage = 1200;
-  LRESULT got = SendMessageW(g_re, EM_GETTEXTEX, (WPARAM)&gt, (LPARAM)b);
+  LRESULT got;
+  for (;;) {
+    got = SendMessageW(g_re, EM_GETTEXTEX, (WPARAM)&gt, (LPARAM)b);
+    if (got < n || g_edit) break;
+    if (n > 500000000) oom();
+    n = n + n/2 + 256;
+    b = realloc(b, ((size_t)n+2)*sizeof(wchar_t));
+    if (!b) oom();
+    gt.cb = (DWORD)((n+1)*sizeof(wchar_t));
+  }
   if (got < 0) got = 0;
   b[got] = 0;
   for (LRESULT i = 0; i < got; i++) if (b[i] == '\v') b[i] = '\r';
@@ -3041,7 +3114,7 @@ static LRESULT CALLBACK re_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
       drop_map(v);
       enter_edit();
       SetFocus(NULL);
-      restore_place(b);
+      restore_position(b,0);
     }
     return 0;
   }
