@@ -1698,7 +1698,6 @@ static void render_view(int keepScroll) {
 }
 
 static void enter_edit(void) {
-  double ratio = get_scroll_ratio();
   int zn = 0, zd = 0;
   SendMessageW(g_re, EM_GETZOOM, (WPARAM)&zn, (LPARAM)&zd);
   g_loading = 1;
@@ -1745,22 +1744,212 @@ static void enter_edit(void) {
   SendMessageW(g_re, EM_SETMODIFY, FALSE, 0);
   if (zn > 0 && zd > 0) SendMessageW(g_re, EM_SETZOOM, (WPARAM)zn, (LPARAM)zd);
   SendMessageW(g_re, WM_SETREDRAW, TRUE, 0);
-  set_scroll_ratio(ratio);
-  POINTL pt = { 2, 2 };
-  LRESULT cp = SendMessageW(g_re, EM_CHARFROMPOS, 0, (LPARAM)&pt);
-  CHARRANGE cr = { (LONG)cp, (LONG)cp };
-  SendMessageW(g_re, EM_EXSETSEL, 0, (LPARAM)&cr);
   InvalidateRect(g_re, NULL, TRUE);
   g_loading = 0;
   g_edit = 1;
   ui_mode_changed();
 }
 
-static void toggle_mode(void) {
-  if (g_edit) { pull_text(); render_view(1); }
-  else { enter_edit(); SetFocus(NULL); }   /* recreates the text caret */
-  SetFocus(g_re);
+static wchar_t *re_text(int *len);
+
+/* Align actual RichEdit UTF-16 positions, including synthetic list/table text.
+   Short lookahead keeps repeated paragraphs in document order. */
+typedef struct { int n, *src; wchar_t *text; } ViewMap;
+static ViewMap view_map(void) {
+  ViewMap v = {0};
+  v.text = re_text(&v.n);
+  v.src = malloc(((size_t)v.n + 1) * sizeof(int));
+  if (!v.src) oom();
+  const wchar_t *s = g_src ? g_src : L"";
+  int n = (int)wcslen(s), i = 0, j = 0;
+  while (i < v.n && j < n) {
+    if (v.text[i] == s[j] || (s[j] == '\n' && v.text[i] == '\r')) {
+      v.src[i++] = j++;
+      continue;
+    }
+    /* Skip hidden destinations even when they exceed the search window. */
+    if (s[j] == ']' && j+1 < n && s[j+1] == '(') {
+      int k = j+2, depth = 1;
+      for (; k < n && s[k] != '\n' && depth; k++) {
+        if (s[k] == '\\' && k+1 < n) k++;
+        else if (s[k] == '(') depth++;
+        else if (s[k] == ')') depth--;
+      }
+      if (!depth) { j = k; continue; }
+    }
+    /* Seek a matching run, preferring nearby matches. */
+    int di = 0, dj = 0, best = -100000;
+    for (int a = 0; a <= 12 && i+a < v.n; a++) {
+      int stop = j + (a ? 96 : 512);
+      for (int b = j; b < n && b < stop; b++) {
+        if (s[b] != v.text[i+a]) continue;
+        int k = 1;
+        while (k < 12 && i+a+k < v.n && b+k < n && s[b+k] == v.text[i+a+k]) k++;
+        int score = 4 * k - 3 * a - (b-j);
+        if (score > best) { best = score; di = a; dj = b-j; }
+        if (k == 12 || b-j > 48-best) break;
+      }
+      if (best >= 48-3*a) break;
+    }
+    if (best == -100000 && i+8 <= v.n && j+512 < n) {
+      int b = j+512;
+      while (b+8 <= n && b-j < 65536 && wcsncmp(s+b,v.text+i,8)) b++;
+      if (b+8 <= n && b-j < 65536) { j = b; continue; }
+    }
+    if (best == -100000) { v.src[i++] = j; continue; }
+    while (di-- > 0) v.src[i++] = j;
+    j += dj;
+  }
+  while (i <= v.n) v.src[i++] = n;
+  return v;
 }
+static void drop_map(ViewMap v) { free(v.src); free(v.text); }
+static int source_at(ViewMap v, int p) {
+  return v.src[p < 0 ? 0 : p > v.n ? v.n : p];
+}
+static int view_at(ViewMap v, int p) {
+  int lo = 0, hi = v.n;
+  while (lo < hi) {
+    int mid = lo + (hi-lo)/2;
+    if (v.src[mid] < p) lo = mid+1; else hi = mid;
+  }
+  return lo;
+}
+typedef struct { CHARRANGE sel; int y; } Bookmark;
+static int char_y(LONG cp) {
+  POINTL pt = {0};
+  SendMessageW(g_re, EM_POSFROMCHAR, (WPARAM)&pt, cp);
+  return pt.y;
+}
+static Bookmark remember_place(void) {
+  Bookmark b;
+  RECT rc;
+  GetClientRect(g_re, &rc);
+  SendMessageW(g_re, EM_EXGETSEL, 0, (LPARAM)&b.sel);
+  b.y = char_y(b.sel.cpMin);
+  if (b.y < 0 || b.y >= rc.bottom || (!g_edit && b.sel.cpMin == b.sel.cpMax)) {
+    POINTL pt = {rc.right/3, rc.bottom/3};
+    b.sel.cpMin = b.sel.cpMax = (LONG)SendMessageW(g_re, EM_CHARFROMPOS, 0, (LPARAM)&pt);
+    if (b.sel.cpMin < 0) b.sel.cpMin = b.sel.cpMax = 0;
+    b.y = char_y(b.sel.cpMin);
+  }
+  return b;
+}
+static void to_source(Bookmark *b, ViewMap v) {
+  LONG a = b->sel.cpMin, z = b->sel.cpMax;
+  b->sel.cpMin = source_at(v,a);
+  b->sel.cpMax = z > a && z <= v.n && v.src[z-1] < v.src[v.n]
+    ? v.src[z-1]+1 : b->sel.cpMin;
+}
+static void restore_place(Bookmark b) {
+  if (!g_edit) {
+    ViewMap v = view_map();
+    b.sel.cpMin = view_at(v,b.sel.cpMin);
+    b.sel.cpMax = view_at(v,b.sel.cpMax);
+    drop_map(v);
+  }
+  SetFocus(g_re);
+  SendMessageW(g_re, EM_EXSETSEL, 0, (LPARAM)&b.sel);
+  LONG line = (LONG)SendMessageW(g_re, EM_EXLINEFROMCHAR, 0, b.sel.cpMin);
+  LONG first = (LONG)SendMessageW(g_re, EM_GETFIRSTVISIBLELINE, 0, 0);
+  SendMessageW(g_re, EM_LINESCROLL, 0, line-first);
+  SCROLLINFO si = {sizeof si, SIF_POS, 0,0,0,0,0};
+  if (GetScrollInfo(g_re, SB_VERT, &si)) {
+    RECT rc;
+    GetClientRect(g_re,&rc);
+    int y = b.y < rc.bottom ? b.y : rc.bottom/2;
+    POINT pt = {0, si.nPos + char_y(b.sel.cpMin) - y};
+    if (pt.y < 0) pt.y = 0;
+    SendMessageW(g_re, EM_SETSCROLLPOS, 0, (LPARAM)&pt);
+  }
+  InvalidateRect(g_re,NULL,FALSE);
+}
+static void toggle_mode(void) {
+  Bookmark b = remember_place();
+  if (g_edit) { pull_text(); render_view(0); }
+  else {
+    ViewMap v = view_map();
+    to_source(&b,v);
+    drop_map(v);
+    enter_edit();
+    SetFocus(NULL);
+  }
+  restore_place(b);
+}
+
+static void reader_mark(int id) {
+  static const wchar_t *left[] = {L"==", L"**", L"~~", L"<u>"};
+  static const wchar_t *right[] = {L"==", L"**", L"~~", L"</u>"};
+  const wchar_t *l = left[id], *r = right[id];
+  int nl = (int)wcslen(l), nr = (int)wcslen(r);
+  Bookmark b = remember_place();
+  ViewMap v = view_map();
+  int x = b.sel.cpMin, y = b.sel.cpMax;
+  if (x < 0 || y > v.n || x >= y) { drop_map(v); return; }
+  to_source(&b,v);
+  int a = b.sel.cpMin, z = b.sel.cpMax, n = v.src[v.n];
+  if (z-a != y-x || wcsncmp(g_src+a,v.text+x,y-x) ||
+      wmemchr(g_src+a,L'\n',z-a)) {
+    drop_map(v);
+    MessageBoxW(g_wnd,L"Select plain text within one source line, or edit the Markdown directly.",APP_NAME,MB_OK);
+    return;
+  }
+  int remove = a >= nl && z+nr <= n && !wcsncmp(g_src+a-nl,l,nl) && !wcsncmp(g_src+z,r,nr);
+  WBuf out = {0};
+  wput(&out,g_src,remove ? a-nl : a);
+  if (!remove) wput(&out,l,nl);
+  wput(&out,g_src+a,z-a);
+  if (!remove) wput(&out,r,nr);
+  int tail = remove ? z+nr : z;
+  wput(&out,g_src+tail,n-tail);
+  wchar_t *old = g_src;
+  g_src = out.p;
+  render_view(0);
+  int len;
+  wchar_t *after = re_text(&len);
+  int ok = len == v.n && !wcscmp(after,v.text);
+  free(after);
+  drop_map(v);
+  if (!ok) {
+    free(g_src);
+    g_src = old;
+    render_view(0);
+    MessageBoxW(g_wnd,L"Formatting would change the displayed text. No changes made.",APP_NAME,MB_OK);
+  } else {
+    free(old);
+    b.sel.cpMin += remove ? -nl : nl;
+    b.sel.cpMax += remove ? -nl : nl;
+    g_dirty = 1;
+    update_title();
+  }
+  restore_place(b);
+}
+static void reader_menu(HWND h, LPARAM pos) {
+  CHARRANGE s;
+  SendMessageW(h,EM_EXGETSEL,0,(LPARAM)&s);
+  UINT f = MF_STRING | (s.cpMin == s.cpMax ? MF_GRAYED : 0);
+  POINT pt = {(short)LOWORD(pos),(short)HIWORD(pos)};
+  if (pos == -1) GetCursorPos(&pt);
+  HMENU menu = CreatePopupMenu();
+  AppendMenuW(menu,f,1,L"\u9ad8\u4eae / \u53d6\u6d88\u9ad8\u4eae\tCtrl+H");
+  AppendMenuW(menu,f,2,L"\u52a0\u7c97 / \u53d6\u6d88\u52a0\u7c97\tCtrl+B");
+  AppendMenuW(menu,f,3,L"\u5220\u9664\u7ebf");
+  AppendMenuW(menu,f,4,L"\u4e0b\u5212\u7ebf\tCtrl+U");
+  AppendMenuW(menu,MF_SEPARATOR,0,NULL);
+  AppendMenuW(menu,f,5,L"\u590d\u5236\tCtrl+C");
+  AppendMenuW(menu,MF_STRING,6,L"\u7f16\u8f91\u6b64\u5904");
+  int cmd = TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,pt.x,pt.y,0,h,NULL);
+  DestroyMenu(menu);
+  if (cmd >= 1 && cmd <= 4) reader_mark(cmd-1);
+  if (cmd == 5) SendMessageW(h,WM_COPY,0,0);
+  if (cmd == 6) {
+    if (s.cpMin == s.cpMax && pos != -1) {
+      ScreenToClient(h,&pt);
+      SendMessageW(h,WM_LBUTTONDBLCLK,0,MAKELPARAM(pt.x,pt.y));
+    } else toggle_mode();
+  }
+}
+
 
 static int load_file(const wchar_t *path) {
   DWORD n = 0;
@@ -2841,6 +3030,29 @@ static void run_test(void) {
 
 /* in read mode the text caret stays hidden */
 static LRESULT CALLBACK re_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
+  if (!g_edit && m == WM_CONTEXTMENU) { reader_menu(h,l); return 0; }
+  if (!g_edit && m == WM_LBUTTONDBLCLK) {
+    POINTL pt = {(short)LOWORD(l),(short)HIWORD(l)};
+    LONG cp = (LONG)SendMessageW(h,EM_CHARFROMPOS,0,(LPARAM)&pt);
+    if (cp >= 0) {
+      Bookmark b = {{cp,cp},char_y(cp)};
+      ViewMap v = view_map();
+      to_source(&b,v);
+      drop_map(v);
+      enter_edit();
+      SetFocus(NULL);
+      restore_place(b);
+    }
+    return 0;
+  }
+  if (m == WM_KEYDOWN && g_edit && w == VK_ESCAPE) { toggle_mode(); return 0; }
+  if (!g_edit && (m == WM_KEYDOWN || m == WM_CHAR) && (GetKeyState(VK_CONTROL)&0x8000)) {
+    if (m == WM_CHAR && (w == 8 || w == 2 || w == 21)) return 0;
+    if (m == WM_KEYDOWN && (w == 'H' || w == 'B' || w == 'U')) {
+      if (!(l & (1L<<30))) reader_mark(w == 'H' ? 0 : w == 'B' ? 1 : 3);
+      return 0;
+    }
+  }
   LRESULT r = CallWindowProcW(g_reProc, h, m, w, l);
   /* RichEdit shows the caret again at various moments; when switching back to edit
      mode the focus is recreated (toggle_mode), which resets the HideCaret count */
